@@ -1,12 +1,11 @@
 {:paths ["src/main" "resources"]
  :deps {org.clojure/clojurescript {:mvn/version "1.12.145"}
         org.clojure/core.async {:mvn/version "1.6.681"}
-        cljs-http/cljs-http {:mvn/version "0.1.48"}
         reagent/reagent {:mvn/version "2.0.1"
-                         :exclusion [cljsjs/react cljsjs/react-dom]}}
+                         :exclusions [cljsjs/react cljsjs/react-dom]}}
  :aliases
  {:dev {:extra-paths ["src/dev"]
-        :extra-deps {thheller/shadow-cljs {:mvn/version "3.4.11"}
+        :extra-deps {thheller/shadow-cljs {:mvn/version "3.5.15"}
                      binaryage/devtools {:mvn/version "1.0.7"}}}
   :test {:extra-deps {org.clojure/test.check {:mvn/version "1.1.1"}}
          :extra-paths ["src/test"]}
@@ -17,6 +16,6 @@
                       :doc-paths    ["docs"]
                       :output-path  "target/doc"
                       :metadata     {:doc/format :markdown}
-                      :project      {:name "Illumina SampleSheet Validator"
+                      :project      {:name "Routine Sequence QC"
                                      :version "0.0.1"
                                      :description ""}}}}}

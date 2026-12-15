@@ -1,42 +1,59 @@
 (ns routine-sequence-qc.loaders
-  (:require-macros [cljs.core.async.macros :refer [go]])
-  (:require [cljs.core.async :refer [<!]]
-            [cljs-http.client :as http]
+  "Loading the data files written by routine-sequence-qc-collector.
+
+  Every load goes through `requests/fetch-json!`, which records progress and
+  failures under :requests in the db (see routine-sequence-qc.requests), and
+  only stores a file if it has the expected shape. Checking the HTTP status
+  alone isn't enough: a dev server (or a misconfigured web server) may
+  answer a request for a missing file with index.html and a 200 status."
+  (:require [routine-sequence-qc.requests :as requests]
             [routine-sequence-qc.state :refer [db]]))
 
-(defn load-sequencing-runs
-  "Pull the sequencing runs from the server and add them to the app db."
-  []
-  (go
-    (let [response (<! (http/get  "data/runs.json"))
-          status (:status response)]
-      (case status
-        200 (let [response-body (:body response)
-                  runs response-body]
-              (swap! db assoc :runs runs))
-        nil))))
+(def runs-url "data/runs.json")
 
+(defn records?
+  "True if `x` is a sequence of maps, the shape of every QC data file."
+  [x]
+  (and (sequential? x) (every? map? x)))
+
+(defn sequencing-runs?
+  [x]
+  (and (records? x) (every? :run_id x)))
+
+(defn load-sequencing-runs
+  "Load the list of sequencing runs and store it in the db."
+  []
+  (requests/fetch-json! db runs-url
+                        {:label "Sequencing runs"
+                         :valid? sequencing-runs?
+                         :tags {:kind :sequencing-runs}
+                         :on-success #(swap! db assoc :runs %)}))
 
 (defn load-library-qc
-  "Given a sequencing run ID, pull the library QC data for that run from the server and add it to the app db."
+  "Load library QC for a run and store it in the db."
   [run-id]
-  (go
-    (let [response (<! (http/get (str "data/library-qc/" run-id "_library_qc.json")))
-          status (:status response)]
-      (case status
-        200 (let [response-body (:body response)
-                  library-qc response-body]
-              (swap! db assoc-in [:library-qc run-id] library-qc))
-        nil))))
+  (requests/fetch-json! db (str "data/library-qc/" run-id "_library_qc.json")
+                        {:label (str "Library QC for " run-id)
+                         :valid? records?
+                         :tags {:kind :library-qc :run-id run-id}
+                         :on-success #(swap! db assoc-in [:library-qc run-id] %)}))
 
 (defn load-species-abundance
-  "Given a sequencing run ID, pull the species abundance data for that run from the server and add it to the app db."
+  "Load species abundances for a run and store them in the db."
   [run-id]
-  (go
-    (let [response (<! (http/get (str "data/species-abundance/" run-id "_species_abundance.json")))
-          status (:status response)]
-      (case status
-        200   (let [response-body (:body response)
-                    species-abundance response-body]
-                (swap! db assoc-in [:species-abundance run-id] species-abundance))
-        nil))))
+  (requests/fetch-json! db (str "data/species-abundance/" run-id "_species_abundance.json")
+                        {:label (str "Species abundance for " run-id)
+                         :valid? records?
+                         :tags {:kind :species-abundance :run-id run-id}
+                         :on-success #(swap! db assoc-in [:species-abundance run-id] %)}))
+
+(defn load-demo-notice
+  "Load the notice that marks a demo deployment (written by
+  scripts/generate-demo-data.py). A real deployment has no such file, so a
+  missing file isn't an error."
+  []
+  (requests/fetch-json! db "data/demo.json"
+                        {:label "Demo notice"
+                         :valid? map?
+                         :optional? true
+                         :on-success #(swap! db assoc :demo %)}))
