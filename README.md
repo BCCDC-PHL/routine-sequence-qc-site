@@ -13,67 +13,14 @@ The 'Node Package Manager' ([NPM](https://www.npmjs.com/)) is required for insta
 
 After cloning this repository, run `npm install` from the top-level of the repo to install the JavaScript dependencies into the `node_modules` directory.
 
-### Emacs - CIDER
-[CIDER](https://cider.mx/) is a clojure(script) development environment for [Emacs](https://www.gnu.org/software/emacs/). To install CIDER, first add the [MELPA](https://melpa.org/#/getting-started) package archive to your Emacs installation. Then install CIDER as follows:
+### Demo data
+
+The site reads the files written by [routine-sequence-qc-collector](https://github.com/BCCDC-PHL/routine-sequence-qc-collector) from `data/`. To develop without real data, generate a made-up demo dataset in the same format (Python 3, standard library only):
 
 ```
-M-x package-install RET cider RET
+npm run demo-data
 ```
 
-Once CIDER has been installed, open the [src/covid_qc/core.cljs](src/covid_qc/core.cljs) file in Emacs. Then, start a CIDER REPL by running:
+This writes 40 runs from 2021 onwards to `target/demo/data`. Most runs pass QC, and a few cover the other cases: old runs collected before run QC checks existed, a run that fails several metrics, and runs that fail a single metric. Each run also has a negative control with no inferred species. While the dev build is running, http://localhost:9501 serves the site with the demo data (http://localhost:9500 still serves `resources/public/data`). Run `python3 scripts/generate-demo-data.py --help` for options.
 
-```
-M-x cider-jack-in-cljs
-```
-
-![cider-jack-in-cljs](doc/images/cider-jack-in-cljs.png)
-
-A new CIDER REPL buffer will be created, resembling this:
-
-![cider-figwheel-startup](doc/images/cider-figwheel-startup.png)
-
-At the same time, a local dev instance of the site will be served from http://localhost:9500.
-
-From the `core.cljs` buffer, type `C-c M-n M-n` to switch the current REPL namespace to `routine-sequence-qc.core`. The REPL prompt should update to show the current namespace.
-
-You should now have a live REPL connection to the site. Open your browser's console:
-
-![chrome-console-01](doc/images/chrome-console-01.png)
-
-Now, in your REPL, type `(js/console.log "Hello, world")` and press enter:
-
-![repl-hello-world](doc/images/repl-hello-world.png)
-
-The expression is automatically compiled to JavaScript and evaluated in the browser. The message should appear in your browser console:
-
-![console-hello-world](doc/images/console-hello-world.png)
-
-### VS Code - Calva
-[Calva](https://calva.io/) is a clojure(script) development environment for [VS Code](https://code.visualstudio.com/). Search for `calva` in the VS Code Extensions marketplace to install it.
-
-Open the `covid-qc` folder in VS Code. Open the VS Code Command Palette (`Ctrl-Shift-P`), and search for `calva`:
-
-![vscode-command-palette-calva-start](doc/images/vscode-command-palette-calva-start.png)
-
-Select "Calva: Start a Project REPL and Connect".
-
-When prompted for a project type, select 'deps.edn + Figwheel Main':
-
-![vscode-command-palette-calva-select-project-type](doc/images/vscode-command-palette-calva-select-project-type.png)
-
-When prompted to select aliases, make sure that no aliases are selected, and click 'OK':
-
-![vscode-command-palette-calva-select-aliases](doc/images/vscode-command-palette-calva-select-aliases.png)
-
-When prompted to select builds, select 'dev' and click 'OK':
-
-![vscode-command-palette-calva-select-builds](doc/images/vscode-command-palette-calva-select-builds.png)
-
-A calva evaluation results output window should appear:
-
-![vscode-calva-output-window](doc/images/vscode-calva-output-window.png)
-
-...and there should be messages printed to the terminal showing that the site has been compiled and served at http://localhost:9500
-
-![vscode-calva-terminal](doc/images/vscode-calva-terminal.png)
-
+The [Demo site](.github/workflows/pages.yml) workflow builds the site with this dataset and publishes it to GitHub Pages on every push to `main`. Enable it once in the repository's Settings > Pages by setting Source to "GitHub Actions".
