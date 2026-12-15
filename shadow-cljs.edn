@@ -1,6 +1,10 @@
 {:deps {:aliases [:dev]}
  :http {:port 9630}
- :dev-http {9500 "resources/public"}
+ ;; 9500 serves real data copied into resources/public/data.
+ ;; 9501 serves the demo dataset (`npm run demo-data` generates it in
+ ;; target/demo); any file in resources/public still takes precedence.
+ :dev-http {9500 "resources/public"
+            9501 ["resources/public" "target/demo"]}
  :builds {:test {:target :node-test
                  :output-to "target/test/test.js"
                  :ns-regexp "-test$"

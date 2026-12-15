@@ -1,0 +1,79 @@
+name: Demo site
+# Builds the site with the generated demo dataset (scripts/generate-demo-data.py)
+# and publishes it to GitHub Pages. No real data is used.
+#
+# One-time setup: in the repository's Settings > Pages, set Source to
+# "GitHub Actions".
+on:
+  push:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+  pages: write
+  id-token: write
+
+concurrency:
+  group: pages
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build demo site
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v7
+
+      - name: Setup Java
+        uses: actions/setup-java@v5
+        with:
+          distribution: 'temurin'
+          java-version: '21'
+
+      - name: Setup Node
+        uses: actions/setup-node@v6
+        with:
+          node-version: '24'
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+
+      - name: Setup Clojure
+        uses: DeLaGuardo/setup-clojure@13.6.1
+        with:
+          cli: latest
+
+      - name: Install Node Dependencies
+        run: npm install
+
+      - name: Build release
+        run: npm run release
+
+      - name: Assemble site with demo data
+        run: |
+          mkdir _site
+          cp -r resources/public/. _site/
+          rm -rf _site/data _site/js/cljs-runtime
+          python3 scripts/generate-demo-data.py --output-dir _site
+
+      - name: Upload site
+        uses: actions/upload-pages-artifact@v4
+        with:
+          path: _site
+
+  deploy:
+    name: Deploy to GitHub Pages
+    needs: build
+    runs-on: ubuntu-latest
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - name: Deploy
+        id: deployment
+        uses: actions/deploy-pages@v4
