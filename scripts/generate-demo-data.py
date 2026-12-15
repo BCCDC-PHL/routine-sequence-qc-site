@@ -10,6 +10,7 @@ made up: run IDs, library IDs, projects, metrics and QC thresholds.
 Output layout (under --output-dir):
 
     data/runs.json
+    data/demo.json                               (marks the data as a demo)
     data/library-qc/<run_id>_library_qc.json
     data/species-abundance/<run_id>_species_abundance.json
     data/bracken-species-abundances/<run_id>/<library_id>_bracken_species_abundances.tsv
@@ -396,6 +397,12 @@ def generate(output_dir, num_runs, seed, start, end):
     # The collector lists runs in run ID order.
     runs.sort(key=lambda r: r["run_id"])
     write_json(os.path.join(data_dir, "runs.json"), runs)
+
+    # Not written by the collector: the site shows this message so that
+    # nobody mistakes the demo for real data.
+    write_json(os.path.join(data_dir, "demo.json"), {
+        "message": "Demo site: all runs, libraries and QC results shown here are made up.",
+    })
     return runs
 
 

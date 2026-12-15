@@ -1,639 +1,467 @@
 (ns routine-sequence-qc.components
+  "Presentational UI components. Components here take the data and event
+  handlers they need as arguments; app state and data loading live in
+  `routine-sequence-qc.core` and `routine-sequence-qc.loaders`."
   (:require [clojure.string :as str]
+            [goog.object :as gobj]
             [reagent.core :as r]
-            [routine-sequence-qc.state :refer [db]]
-            [routine-sequence-qc.loaders :as loaders]
-            [routine-sequence-qc.grid :as grid]
-            [routine-sequence-qc.color :refer [palette]]))
+            [ag-grid-react :refer [AgGridReact]]
+            [react-resizable-panels :refer [Group Panel Separator]]
+            [routine-sequence-qc.run-id :as run-id]))
 
+(def ag-grid-react (r/adapt-react-class AgGridReact))
 
-;; Header Component
+;; Resizable layout
+;;
+;; Thin wrappers around react-resizable-panels. A `panel-group` lays out its
+;; `panel` children in a row (:orientation "horizontal") or column
+;; ("vertical"); put a `resize-handle` between panels to let users drag
+;; the boundary. Panel sizes given as strings are percentages, unless they
+;; end in "px".
+
+(def panel-group (r/adapt-react-class Group))
+
+(def ^:private panel* (r/adapt-react-class Panel))
+
+(defn panel
+  "A resizable panel. Its content is given the panel's full height so
+  tables inside can size themselves with height: 100%."
+  [props & children]
+  (into [panel* (update props :style #(merge {:height "100%"} %))] children))
+
+(def separator (r/adapt-react-class Separator))
+
+(defn resize-handle []
+  [separator {:className "resize-handle"}])
+
+;; Header
 
 (defn header
-  "Component for displaying the header."
+  "Page header: title and app version on the left, logo on the right.
+  Styled by the .app-header rules in style.css."
   [app-version]
-  [:header {:style {:display "grid"
-                    :grid-template-columns "repeat(2, 1fr)"
-                    :align-items "center"
-                    :height "48px"}}
-   [:div {:style {:display "grid"
-                  :grid-template-columns "repeat(2, 1fr)"
-                  :align-items "center"}}
-    [:h1 {:style {:font-family "Arial" :color (:bccdc-blue palette) :margin "0px"}} "Routine Sequence QC"] [:p {:style {:font-family "Arial" :color "grey" :justify-self "start"}} app-version]]
-   [:div {:style {:display "grid" :align-self "center" :justify-self "end"}}
-    [:img {:src "images/logo.svg" :height "48px"}]]])
+  [:header.app-header
+   [:div.app-title
+    [:h1 "Routine Sequence QC"]
+    [:span.app-version app-version]]
+   [:img {:src "images/logo.svg" :alt "BCCDC logo" :height "48px"}]])
 
-;; Cell Renderers
+(defn demo-notice
+  "A notice that the site is showing demo data. Renders nothing without a
+  message."
+  [message]
+  (when message
+    [:div.demo-notice {:role "note"} message]))
 
-(defn cell-renderer-hyperlink-button [text params]
-  (r/as-element
-   [:button
-    [:a {:href (str (.-value params))
-         :style {:color "inherit"}
-         :text-decoration "inherit"
-         :target "_blank"} text]]))
+;; Errors
 
-(defn cell-renderer-hyperlink-multiqc [params]
-  (cell-renderer-hyperlink-button "MultiQC" params))
+(defn error-banner
+  "Lists data files that failed to load, each with Retry and Dismiss.
+  `errors` is a seq of [url request] pairs (see
+  routine-sequence-qc.requests/errors). Renders nothing when there are no
+  errors."
+  [{:keys [errors on-dismiss]}]
+  (when (seq errors)
+    [:div.error-banner {:role "alert"}
+     (for [[url {:keys [label message retry]}] errors]
+       ^{:key url}
+       [:div.error-banner-item
+        [:span [:strong "Couldn't load " label ": "] message]
+        [:span.error-banner-actions
+         [:button {:on-click retry} "Retry"]
+         [:button {:on-click #(on-dismiss url) :aria-label "Dismiss"} "×"]]])]))
 
-(defn cell-renderer-hyperlink-fastqc-r1 [params]
-  (cell-renderer-hyperlink-button "FastQC R1" params))
+(def error-boundary
+  "Catches errors thrown while rendering its children, so a bug in one panel
+  shows a message there instead of blanking the whole page.
 
-(defn cell-renderer-hyperlink-fastqc-r2 [params]
-  (cell-renderer-hyperlink-button "FastQC R2" params))
+  The error has to live in React state set by getDerivedStateFromError:
+  React re-renders the boundary straight after that, before
+  componentDidCatch runs, so anything set later is too late."
+  (r/create-class
+   {:display-name "ErrorBoundary"
+    :get-derived-state-from-error (fn [e] #js {:error e})
+    :component-did-catch (fn [_this e _info]
+                           (js/console.error "Render error caught by boundary" e))
+    :reagent-render
+    (fn [& children]
+      (let [^js this (r/current-component)
+            ^js state (.-state this)
+            error (when state (.-error state))]
+        (if error
+          [:div.panel-error
+           [:p [:strong "Something went wrong displaying this panel."]]
+           [:p.panel-error-detail (str (or (ex-message error) (.-message ^js error) error))]
+           [:button {:on-click #(.setState this #js {:error nil})} "Try again"]]
+          (into [:<>] children))))}))
 
-(defn cell-renderer-hyperlink-bracken [params]
-  (cell-renderer-hyperlink-button "Abundances" params))
+;; Cells
 
+(defn- select-contents!
+  "Select all the text inside DOM element `el`."
+  [el]
+  (some-> (js/window.getSelection) (.selectAllChildren el)))
 
-;; Sequencing Runs Table
+(defn- copy-button
+  "Copies `text` to the clipboard and briefly shows a tick. Needs a secure
+  context (https or localhost); clipboard failures fall back to selecting
+  the text so the user can press Ctrl+C."
+  [_text _select-fallback!]
+  (let [copied? (r/atom false)]
+    (fn [text select-fallback!]
+      [:button.copy-button
+       {:type "button"
+        :title "Copy to clipboard"
+        :aria-label (str "Copy " text)
+        :on-click (fn [e]
+                    (.stopPropagation e)
+                    (-> (js/navigator.clipboard.writeText text)
+                        (.then (fn []
+                                 (reset! copied? true)
+                                 (js/setTimeout #(reset! copied? false) 1500)))
+                        (.catch (fn [_] (select-fallback!)))))}
+       (if @copied? "✓" "⧉")])))
 
-;; Sequencing Runs Table Helper Fns
+(defn- id-cell
+  [{:keys [value copy-button?]}]
+  (let [text-el (atom nil)
+        select! #(some-> @text-el select-contents!)]
+    [:span.id-cell
+     [:span.id-cell-text {:ref #(reset! text-el %)
+                          :on-double-click select!}
+      value]
+     (when (and copy-button? value js/navigator.clipboard)
+       [copy-button value select!])]))
 
-(defn run-id->date
-  "Extract the date from a run ID as an ISO-8601 string YYYY-MM-DD"
-  [run-id]
-  (let [date-part (first (str/split run-id "_"))
-        normalized-date (cond (= 6 (count date-part))
-                              (str "20" (subs date-part 0 6))
-                              (= 8 (count date-part))
-                              (subs date-part 0 8))
-        year (subs normalized-date 0 4)
-        month (subs normalized-date 4 6)
-        day (subs normalized-date 6 8)]
-    (str/join "-" [year month day])))
+(defn id-cell-renderer
+  "Returns a cellRenderer for ID columns. IDs like
+  20251201_SH01234_0012_ASC2104829-SC3 contain a \"-\", which the browser
+  treats as a word break; double-clicking these cells selects the whole ID
+  instead. With `copy-button?`, a copy button appears when the row is
+  hovered."
+  [& {:keys [copy-button?]}]
+  (fn [^js params]
+    (r/as-element [id-cell {:value (.-value params)
+                            :copy-button? copy-button?}])))
 
-(defn get-applied-qc-threshold
-  "Given a run with structure: {:run_qc_check {:checked_metrics [{:metric \"metric1\"}]}},
-  and a name of a metric, return the threshold that was applied for QC of that metric."
-  [run metric-name]
-  (let [checked-metrics (get-in run [:run_qc_check :checked_metrics])
-        metric-of-interest (first (filter #(= (:metric %) metric-name) checked-metrics))]
-    (get metric-of-interest :threshold "Unknown")))
+(defn link-cell-renderer
+  "Returns a cellRenderer that shows the cell's URL as a link labelled
+  `text`, opening in a new tab."
+  [text]
+  (fn [^js params]
+    (when-let [href (.-value params)]
+      (r/as-element [:a.link-button {:href href :target "_blank" :rel "noopener noreferrer"} text]))))
 
-(defn run-selected
-  "Function to run when a row is selected in the runs table."
-  [e]
-  (let [previously-selected-run-ids (:selected-run-ids @db)
-        currently-selected-run-id (:run_id (first (grid/get-selected-rows e)))]
-    (loaders/load-library-qc currently-selected-run-id)
-    (loaders/load-species-abundance currently-selected-run-id)
-    (swap! db assoc-in [:selected-run-id] currently-selected-run-id)))
+(defn fixed
+  "A valueFormatter showing numbers with `decimals` decimal places. Values
+  stay numbers in the row data, so sorting and number filters work on them.
+  Missing values are shown blank."
+  [decimals]
+  (fn [^js params]
+    (let [v (.-value params)]
+      (if (number? v) (.toFixed v decimals) ""))))
 
-(defn qc-status-style
-  [params]
-  (let [cell-value (. params -value)]
-    (cond (= "PASS" cell-value) (clj->js {:backgroundColor (:green palette)})
-          (and (string? cell-value)
-               (re-find #"PASS" cell-value))
-          (clj->js {:backgroundColor (:green palette)})
-          (= "WARN" cell-value) (clj->js {:backgroundColor (:yellow palette)})
-          (= "FAIL" cell-value) (clj->js {:backgroundColor (:red palette)})
-          :else (clj->js {:backgroundColor (:grey palette)}))))
+(defn link-column
+  "Column def for a column of links."
+  [field header-name text]
+  {:field field
+   :headerName header-name
+   :cellRenderer (link-cell-renderer text)
+   :width 100
+   :minWidth 90
+   :sortable false
+   :filter false
+   :floatingFilter false})
 
-(defn qc-metric-style
-  [metric]
-  (fn [params]
-    (let [row-data (js->clj (. params -data) {:keywordize-keys true})
-          checked-metrics (get-in row-data [:run_qc_check :checked_metrics])
-          checked-metric (first (filter #(= (:metric %) metric) checked-metrics))
-          pass-fail (get-in checked-metric [:pass_fail])]
-      (cond (= pass-fail "FAIL")
-            (clj->js {:backgroundColor (:red palette)})
-            :else (clj->js {})))))
+;; Tables
 
-(defn add-run-date
-  [{:keys [run_id] :as run}]
-  (let [date (run-id->date run_id)]
-    (assoc run :run_date date)))
+(def default-col-def
+  ;; :minWidth stops sizeColumnsToFit squeezing headers into unreadable
+  ;; stubs in a narrow table; it scrolls sideways instead.
+  {:minWidth 100
+   :sortable true
+   :resizable true
+   :filter true
+   :floatingFilter true})
 
-(defn add-qc-status
-  [run]
-  (let [qc-status (get-in run [:run_qc_check :overall_qc_pass_fail])]
-    (assoc run :run_qc_check_status qc-status)))
-
-(defn add-error-rate
-  [run]
-  (let [checked-metrics (get-in run [:run_qc_check :checked_metrics])
-        error-rate-check (filter #(= (:metric %) "ErrorRate") checked-metrics)
-        error-rate (if (empty? error-rate-check)
-                     nil
-                     (:value (first error-rate-check)))]
-    (assoc run :run_error_rate error-rate)))
-
-(defn add-percent-pf
-  [run]
-  (let [checked-metrics (get-in run [:run_qc_check :checked_metrics])
-        percent-pf-check (filter #(= (:metric %) "PercentPf") checked-metrics)
-        percent-pf (if (empty? percent-pf-check)
-                     nil
-                     (:value (first percent-pf-check)))]
-    (assoc run :run_percent_pf percent-pf)))
-
-(defn add-percent-q30
-  [run]
-  (let [checked-metrics (get-in run [:run_qc_check :checked_metrics])
-        percent-q30-check (filter #(= (:metric %) "PercentGtQ30") checked-metrics)
-        percent-q30 (if (empty? percent-q30-check)
-                      nil
-                      (:value (first percent-q30-check)))]
-    (assoc run :run_percent_q30 percent-q30)))
-
-(defn add-percent-aligned
-  [run]
-  (let [checked-metrics (get-in run [:run_qc_check :checked_metrics])
-        percent-aligned-check (filter #(= (:metric %) "PercentAligned") checked-metrics)
-        percent-aligned (if (empty? percent-aligned-check)
-                          nil
-                          (:value (first percent-aligned-check)))]
-    (assoc run :run_percent_aligned percent-aligned)))
-
-(defn add-yield
-  [run]
-  (let [checked-metrics (get-in run [:run_qc_check :checked_metrics])
-        yield-check (filter #(= (:metric %) "YieldTotal") checked-metrics)
-        yield (if (empty? yield-check)
-                nil
-                (:value (first yield-check)))]
-    (assoc run :run_yield yield)))
-
-(defn add-fastq-data [run]
-  (let [checked-metrics (get-in run [:run_qc_check :checked_metrics])
-        fastq-data-check (filter #(= (:metric %) "SumSampleFastqFileSizesMb") checked-metrics)
-        fastq-data (if (empty? fastq-data-check)
-                     nil
-                     (:value (first fastq-data-check)))]
-    (assoc run :run_fastq_data_mb fastq-data)))
-
-(defn add-multiqc-link
-  [run]
-  (let [run-id (:run_id run)]
-    (assoc run :multiqc_link (str "data/multiqc/" run-id "_multiqc.html"))))
-
-(defn export-illumina-runs-table
-  [grid-ref today-iso-str]
-  (.exportDataAsCsv (.-api (.-current grid-ref)) (clj->js {:fileName (str today-iso-str "_illumina_sequencing_runs_routine_qc.csv")})))
-
-;; Sequencing Runs Table Column Defs
-
-(defn illumina-runs-table-column-defs
-  [latest-run]
-  [{:field "run_id"
-    :headerName "Run ID"
-    :minWidth 200
-    :resizable true
-    :filter "agTextColumnFilter"
-    :sortable true
-    :floatingFilter true}
-   {:field "run_date"
-    :headerName "Run Date"
-    :hide true
-    :sort "desc"}
-   {:field "run_qc_check_status"
-    :headerName "QC Status"
-    :minWidth 128
-    :maxWidth 172
-    :resizable true
-    :filter "agTextColumnFilter"
-    :sortable true
-    :floatingFilter true
-    :cellStyle qc-status-style
-    :headerTooltip "Overall Run QC Status"}
-   {:field "multiqc_link"
-    :headerName "MultiQC"
-    :minWidth 96
-    :maxWidth 128
-    :resizable true
-    :cellRenderer cell-renderer-hyperlink-multiqc
-    :floatingFilter true}
-   {:field "run_error_rate"
-    :headerName "Error Rate"
-    :minWidth 96
-    :maxWidth 128
-    :resizable true
-    :filter "agNumberColumnFilter"
-    :sortable true
-    :floatingFilter true
-    :cellStyle (qc-metric-style "ErrorRate")
-    :headerTooltip (str "Sequencing Error Rate\n"
-                        "Estimated from PhiX alignment.\n"
-                        "Current Threshold: " (get-applied-qc-threshold latest-run "ErrorRate") "%")
-    :tooltipValueGetter #(str "Applied Threshold: "
-                              (get-applied-qc-threshold (grid/get-cell-data %) "ErrorRate") "%")}
-   {:field "run_percent_pf"
-    :headerName "% Pass Filter"
-    :minWidth 110
-    :maxWidth 128
-    :resizable true
-    :filter "agNumberColumnFilter"
-    :sortable true
-    :floatingFilter true
-    :cellStyle (qc-metric-style "PercentPf")
-    :headerTooltip (str "Percentage of Clusters Passed Filter\n"
-                        "Low-quality clusters are filtered out and do not generate reads\n"
-                        "Current Threshold: " (get-applied-qc-threshold latest-run "PercentPf") "%")
-    :tooltipValueGetter #(str "Applied Threshold: "
-                              (get-applied-qc-threshold (grid/get-cell-data %) "PercentPf") "%")}
-   {:field "run_percent_q30"
-    :headerName "% Q30"
-    :minWidth 96
-    :maxWidth 128
-    :resizable true
-    :filter "agNumberColumnFilter"
-    :sortable true
-    :floatingFilter true
-    :cellStyle (qc-metric-style "PercentGtQ30")
-    :headerTooltip (str "Percentage of bases with Quality Score over 30\n"
-                        "Q30 is ~1/1000 chance of error.\n"
-                        "Current Threshold: " (get-applied-qc-threshold latest-run "PercentGtQ30") "%")
-    :tooltipValueGetter #(str "Applied Threshold: "
-                              (get-applied-qc-threshold (grid/get-cell-data %) "PercentGtQ30") "%")}
-   {:field "run_percent_aligned"
-    :headerName "% PhiX Aligned"
-    :minWidth 128
-    :maxWidth 256
-    :resizable true
-    :filter "agNumberColumnFilter"
-    :sortable true
-    :floatingFilter true
-    :cellStyle (qc-metric-style "PercentAligned")
-    :headerTooltip (str "Percentage of reads aligned to PhiX\n"
-                        "PhiX is included as internal control on most runs.\n"
-                        "Current Threshold: " (get-applied-qc-threshold latest-run "PercentAligned") "%")
-    :tooltipValueGetter #(str "Applied Threshold: "
-                              (get-applied-qc-threshold (grid/get-cell-data %) "PercentAligned") "%")}
-   {:field "run_yield"
-    :headerName "Yield (GBases)"
-    :minWidth 128
-    :maxWidth 256
-    :resizable true
-    :filter "agNumberColumnFilter"
-    :sortable true
-    :floatingFilter true
-    :cellStyle (qc-metric-style "YieldTotal")
-    :headerTooltip (str "Total Run Yield, in Gigabases\n"
-                        "The sum of sequence data across all samples.\n"
-                        "Current Threshold: " (get-applied-qc-threshold latest-run "YieldTotal") " Gb")
-    :tooltipValueGetter #(str "Applied Threshold: "
-                              (get-applied-qc-threshold (grid/get-cell-data %) "YieldTotal") " Gb")}
-   {:field "run_fastq_data_mb"
-    :headerName "Fastq Data (Mbytes)"
-    :minWidth 128
-    :maxWidth 150
-    :resizable true
-    :filter "agNumberColumnFilter"
-    :sortable true
-    :floatingFilter true
-    :cellStyle (qc-metric-style "SumSampleFastqFileSizesMb")
-    :headerTooltip (str "Total Sample Fastq data, in Megabytes\n"
-                        "The sum of sequence data across all samples.\n"
-                        "Current Threshold: " (get-applied-qc-threshold latest-run "SumSampleFastqFileSizesMb") " MB")
-    :tooltipValueGetter #(str "Applied Threshold: "
-                              (get-applied-qc-threshold (grid/get-cell-data %) "SumSampleFastqFileSizesMb") " MB")}])
-
-;; Sequencing Runs Table Component
-
-(defn illumina-runs-table
-  "Component for displaying Illumina sequencing runs."
+(defn today-iso-date
+  "Today's local date as YYYY-MM-DD, for export file names."
   []
-  (let [runs (:runs @db)
-        grid-ref (clj->js {:current nil})
-        today-js-date (new js/Date)
-        today-y-m-d [(.getFullYear today-js-date) (+ 1 (.getMonth today-js-date)) (.getDate today-js-date)]
-        today-iso-str (str/join "-" today-y-m-d)
-        row-data (->> runs
-                      (map add-run-date)
-                      (map add-multiqc-link)
-                      (map add-qc-status)
-                      (map add-error-rate)
-                      (map add-percent-pf)
-                      (map add-percent-q30)
-                      (map add-percent-aligned)
-                      (map add-yield)
-                      (map add-fastq-data))
-        latest-run (last (sort-by :run_date row-data))]
-    [:div {:style {:display "grid"
-                   :grid-template-columns "1fr"
-                   :grid-template-rows "23fr 1fr"}}
-     [:div {:class "ag-theme-balham"
-            :style {}}
-      [grid/ag-grid-react
-       {:ref grid-ref
-        :columnDefs (illumina-runs-table-column-defs latest-run)
-        :rowData row-data
-        :getRowId (fn [params]
-                    (let [^js data (.-data params)]
-                      (.-run_id data)))
-        :theme "legacy"
-        :pagination false
-        :rowSelection {:mode "singleRow" :checkboxes true}
-        :enableCellTextSelection true
-        :tooltipShowDelay 10
-        :tooltipHideDelay 50
-        :enableBrowserTooltips true
-        :onFirstDataRendered #(-> % .-api .sizeColumnsToFit)
-        :onSelectionChanged run-selected}
-       ]]
-      [:div {:style {:grid-row "2"}}
-       [:button {:onClick #(export-illumina-runs-table grid-ref today-iso-str)} "Export CSV"]]]))
+  (let [d (js/Date.)
+        pad #(.padStart (str %) 2 "0")]
+    (str (.getFullYear d) "-" (pad (inc (.getMonth d))) "-" (pad (.getDate d)))))
 
-;;
-;; Library QC Table
-;;
+(defn- table
+  "An ag-grid table that fills its container, with an Export CSV button
+  below it when `export-file-name` is given. `opts` is merged over the
+  defaults shared by every table on the page.
 
-;; Library QC Table Helpers
+  `loading?` shows ag-grid's loading overlay; `no-rows-message` is shown
+  when there are no rows; `on-first-data-rendered` is called with the grid
+  event once rows appear. Columns are fitted to the table's width unless
+  `size-to-fit?` is false."
+  [_props _opts]
+  (let [grid-api (atom nil)
+        ;; ag-grid doesn't redraw a no-rows overlay that's already showing
+        ;; when overlayNoRowsTemplate changes, so the message would go stale
+        ;; (e.g. after a run is deselected). This overlay component reads
+        ;; the message from a ratom instead, so it updates in place.
+        message (r/atom nil)
+        no-rows-overlay (r/reactify-component (fn [] [:span @message]))]
+    (fn [{:keys [loading? no-rows-message on-first-data-rendered export-file-name size-to-fit?]
+          :or {size-to-fit? true}}
+         opts]
+      (reset! message (or no-rows-message "No rows"))
+      (let [fit! (fn [^js e] (when size-to-fit? (.sizeColumnsToFit (.-api e))))]
+        [:div.table-panel
+         [:div.ag-theme-balham.table-grid
+          [ag-grid-react
+           (merge {:loading (boolean loading?)
+                   :noRowsOverlayComponent no-rows-overlay
+                   :defaultColDef default-col-def
+                   :theme "legacy"
+                   :pagination false
+                   :enableCellTextSelection true
+                   :enableBrowserTooltips true
+                   :onGridReady (fn [^js e] (reset! grid-api (.-api e)))
+                   :onFirstDataRendered (fn [^js e]
+                                          (fit! e)
+                                          (when on-first-data-rendered (on-first-data-rendered e)))
+                   :onGridSizeChanged fit!}
+                  opts)]]
+         (when export-file-name
+           [:div.table-toolbar
+            [:button {:on-click #(some-> ^js @grid-api
+                                         (.exportDataAsCsv #js {:fileName (export-file-name)}))}
+             "Export CSV"]])]))))
 
-(defn export-sequence-qc-table
-  [grid-ref run-id]
-  (.exportDataAsCsv (.-api (.-current grid-ref)) (clj->js {:fileName (str run-id "_library_qc.csv")})))
+;; Sequencing runs table
 
-;; Library QC Table Column Definitions
+(def qc-status-class-rules
+  "cellClassRules colouring a run QC status cell via the qc-* classes in
+  style.css. Runs without a QC check (collected before run QC checks
+  existed) are grey."
+  (let [status (fn [^js params] (.-value params))
+        passed? #(let [v (status %)] (and (string? v) (str/includes? v "PASS")))
+        warned? #(= "WARN" (status %))
+        failed? #(= "FAIL" (status %))]
+    {"qc-pass" passed?
+     "qc-warn" warned?
+     "qc-fail" failed?
+     "qc-undetermined" #(not (or (passed? %) (warned? %) (failed? %)))}))
 
-(def library-sequence-qc-column-defs
+(def run-qc-metrics
+  "Run-level QC metrics shown in the runs table, in column order.
+  `:metric` is the name used in a run's :checked_metrics."
+  [{:metric "ErrorRate"
+    :header-name "Error Rate"
+    :description "Sequencing Error Rate\nEstimated from PhiX alignment."
+    :decimals 2
+    :unit "%"}
+   {:metric "PercentPf"
+    :header-name "% Pass Filter"
+    :description "Percentage of Clusters Passed Filter\nLow-quality clusters are filtered out and do not generate reads."
+    :decimals 2
+    :unit "%"}
+   {:metric "PercentGtQ30"
+    :header-name "% Q30"
+    :description "Percentage of bases with Quality Score over 30\nQ30 is ~1/1000 chance of error."
+    :decimals 2
+    :unit "%"}
+   {:metric "PercentAligned"
+    :header-name "% PhiX Aligned"
+    :description "Percentage of reads aligned to PhiX\nPhiX is included as internal control on most runs."
+    :decimals 2
+    :unit "%"}
+   {:metric "YieldTotal"
+    :header-name "Yield (GBases)"
+    :description "Total Run Yield, in Gigabases\nThe sum of sequence data across all samples."
+    :decimals 2
+    :unit " Gb"}
+   {:metric "SumSampleFastqFileSizesMb"
+    :header-name "Fastq Data (MB)"
+    :description "Total Sample Fastq data, in Megabytes\nThe sum of sequence data across all samples."
+    :decimals 0
+    :unit " MB"}])
+
+(defn threshold-text
+  "Describe a checked metric's threshold, e.g. \"above 70%\". nil if the
+  metric has no threshold."
+  [{:keys [threshold pass_above_or_below]} unit]
+  (when (some? threshold)
+    (str (when pass_above_or_below (str pass_above_or_below " ")) threshold unit)))
+
+(defn qc-metric-column-def
+  "Runs table column for one of `run-qc-metrics`. The cell is highlighted
+  if the metric failed QC, and its tooltip shows the threshold applied to
+  that run. `current` is the most recent run's check of this metric, for
+  the header tooltip."
+  [{:keys [metric header-name description decimals unit]} current]
+  (let [metric-field (fn [^js params field]
+                       (gobj/getValueByKeys params "data" "qc_metrics" metric field))]
+    {:field (str "qc_metrics." metric ".value")
+     :headerName header-name
+     :headerTooltip (str description
+                         (when-let [t (threshold-text current unit)]
+                           (str "\nCurrent threshold: " t)))
+     :width 120
+     :type "numericColumn"
+     :filter "agNumberColumnFilter"
+     :valueFormatter (fixed decimals)
+     :tooltipValueGetter (fn [^js params]
+                           (when-let [t (threshold-text {:threshold (metric-field params "threshold")
+                                                         :pass_above_or_below (metric-field params "pass_above_or_below")}
+                                                        unit)]
+                             (str "Applied threshold: " t)))
+     :cellClassRules {"qc-fail" #(= "FAIL" (metric-field % "pass_fail"))}}))
+
+(defn sequencing-runs-table-column-defs
+  "`current-checks` maps each metric name to the most recent run's check
+  of it."
+  [current-checks]
+  (into [{:field "run_id"
+          :headerName "Run ID"
+          :width 290
+          :filter "agTextColumnFilter"
+          :cellRenderer (id-cell-renderer :copy-button? true)
+          :comparator run-id/compare-run-ids
+          :sort "desc"}
+         {:field "run_qc_check.overall_qc_pass_fail"
+          :headerName "QC Status"
+          :headerTooltip "Overall Run QC Status"
+          :width 110
+          :filter "agTextColumnFilter"
+          :cellClassRules qc-status-class-rules
+          :tooltipValueGetter (fn [^js params]
+                                (when (nil? (.-value params))
+                                  "No run QC check was recorded for this run"))}
+         (link-column "multiqc_link" "MultiQC" "MultiQC")]
+        (map #(qc-metric-column-def % (get current-checks (:metric %))))
+        run-qc-metrics))
+
+(defn sequencing-runs-table
+  "Sequencing runs table. One run may be selected at a time.
+  Also takes :loading?, :no-rows-message and :on-first-data-rendered
+  (see `table`).
+
+  Columns keep their own widths rather than being fitted to the panel:
+  the run ID, status and MultiQC columns fill the panel's initial width,
+  and widening the panel reveals the metric columns."
+  [{:keys [row-data current-checks on-selection-changed] :as props}]
+  [table (assoc props
+                :size-to-fit? false
+                :export-file-name #(str (today-iso-date) "_illumina_sequencing_runs_routine_qc.csv"))
+   {:columnDefs (sequencing-runs-table-column-defs current-checks)
+    :rowData row-data
+    :getRowId (fn [^js params] (.. params -data -run_id))
+    :rowSelection {:mode "singleRow" :checkboxes true}
+    :tooltipShowDelay 10
+    :tooltipHideDelay 50
+    :onSelectionChanged on-selection-changed}])
+
+;; Library QC table
+
+(def library-qc-column-defs
   [{:field "library_id"
     :headerName "Library ID"
-    :maxWidth 200
-    :sortable true
-    :resizable true
+    :minWidth 150
+    :maxWidth 220
     :filter "agTextColumnFilter"
-    :pinned "left"
-    :floatingFilter true}
+    :cellRenderer (id-cell-renderer)
+    :pinned "left"}
    {:field "project_id"
     :headerName "Project ID"
     :maxWidth 200
-    :sortable true
-    :resizable true
-    :filter "agTextColumnFilter"
-    :floatingFilter true}
+    :filter "agTextColumnFilter"}
    {:field "inferred_species_name"
     :headerName "Inferred Species"
-    :maxWidth 200
-    :sortable true
-    :resizable true
-    :filter "agTextColumnFilter"
-    :floatingFilter true}
+    :tooltipField "inferred_species_name"
+    :maxWidth 220
+    :filter "agTextColumnFilter"}
    {:field "inferred_species_percent"
-    :maxWidth 160
     :headerName "Species Reads (%)"
-    :sortable true
-    :resizable true
-    :filter "agNumberColumnFilter"
-    :type "numericColumn"
-    :floatingFilter true}
-   {:field "inferred_species_genome_size_mb"
-    :maxWidth 140
-    :headerName "Genome Size (Mb)"
-    :sortable true
-    :resizable true
-    :filter "agNumberColumnFilter"
-    :type "numericColumn"
-    :floatingFilter true}
-   {:field "total_bases"
-    :maxWidth 140
-    :headerName "Total Bases (Mb)"
-    :sortable true
-    :resizable true
-    :filter "agNumberColumnFilter"
-    :type "numericColumn"
-    :floatingFilter true}
-   {:field "percent_bases_above_q30"
     :maxWidth 160
+    :type "numericColumn"
+    :filter "agNumberColumnFilter"
+    :valueFormatter (fixed 2)}
+   {:field "inferred_species_genome_size_mb"
+    :headerName "Genome Size (Mb)"
+    :maxWidth 140
+    :type "numericColumn"
+    :filter "agNumberColumnFilter"
+    :valueFormatter (fixed 1)}
+   {:field "total_megabases"
+    :headerName "Total Bases (Mb)"
+    :maxWidth 140
+    :type "numericColumn"
+    :filter "agNumberColumnFilter"
+    :valueFormatter (fixed 3)}
+   {:field "percent_bases_above_q30"
     :headerName "Bases Above Q30 (%)"
-    :sortable true
-    :resizable true
-    :filter "agNumberColumnFilter"
+    :maxWidth 160
     :type "numericColumn"
-    :floatingFilter true}
+    :filter "agNumberColumnFilter"
+    :valueFormatter (fixed 2)}
    {:field "inferred_species_estimated_depth"
-    :maxWidth 172
     :headerName "Est. Depth Coverage"
-    :sortable true
-    :resizable true
-    :filter "agNumberColumnFilter"
+    :maxWidth 172
     :type "numericColumn"
-    :floatingFilter true}
-   {:field "fastqc_r1_link"
-    :headerName "FastQC R1"
-    :maxWidth 96
-    :cellRenderer cell-renderer-hyperlink-fastqc-r1}
-   {:field "fastqc_r2_link"
-    :headerName "FastQC R2"
-    :maxWidth 96
-    :cellRenderer cell-renderer-hyperlink-fastqc-r2}])
+    :filter "agNumberColumnFilter"
+    :valueFormatter (fixed 2)}
+   (link-column "fastqc_r1_link" "FastQC R1" "R1")
+   (link-column "fastqc_r2_link" "FastQC R2" "R2")])
 
-;; Library QC Table Component
+(defn library-qc-table
+  "Library QC for the selected run. Also takes :loading? and
+  :no-rows-message (see `table`)."
+  [{:keys [row-data run-id] :as props}]
+  [table (assoc props :export-file-name #(str run-id "_library_qc.csv"))
+   {:columnDefs library-qc-column-defs
+    :rowData row-data
+    :getRowId (fn [^js params] (.. params -data -library_id))}])
 
-(defn library-sequence-qc-table
-  "Component for displaying library sequence QC data."
-  []
-  (let [grid-ref (clj->js {:current nil})
-        currently-selected-run-id (:selected-run-id @db)
-        selected-run-library-qc (get-in @db [:library-qc currently-selected-run-id])
-        add-fastqc-r1-link #(assoc % :fastqc_r1_link (str "data/fastqc/" currently-selected-run-id "/" (:library_id %) "_R1_fastqc.html"))
-        add-fastqc-r2-link #(assoc % :fastqc_r2_link (str "data/fastqc/" currently-selected-run-id "/" (:library_id %) "_R2_fastqc.html"))
-        row-data (->> selected-run-library-qc
-                      (map (fn [x] (update x :inferred_species_percent #(if % (.toFixed % 2) 0.00))))
-                      (map (fn [x] (update x :total_bases #(when % (.toFixed (/ % 1000000) 3)))))
-                      (map (fn [x] (update x :inferred_species_estimated_depth #(if % (.toFixed % 2) nil))))
-                      (map (fn [x] (update x :percent_bases_above_q30 #(when % (.toFixed % 2)))))
-                      (map add-fastqc-r1-link)
-                      (map add-fastqc-r2-link))]
-    [:div {:style {:display "grid"
-                   :grid-template-columns "1fr"
-                   :grid-template-rows "11fr 1fr"}}
-     [:div {:class "ag-theme-balham"
-            :style {}}
-      [grid/ag-grid-react
-       {:ref grid-ref
-        :column-defs library-sequence-qc-column-defs
-        :rowData row-data
-        :getRowId (fn [params]
-                    (let [^js data (.-data params)]
-                      (.-library_id data)))
-        :theme "legacy"
-        :pagination false
-        :enableCellTextSelection true
-        :onFirstDataRendered #(-> % .-api .sizeColumnsToFit)
-        :onSelectionChanged #()}]]
-     [:div {:style {:grid-row "2"}}
-      [:button {:onClick #(export-sequence-qc-table grid-ref currently-selected-run-id)} "Export CSV"]]]))
+;; Species abundance table
 
-;; Species Abundance Table Helpers
+(defn- abundance-columns
+  "Column group for the `n`th most abundant species."
+  [n header-name]
+  {:headerName header-name
+   :children [{:field (str "abundance_" n "_name")
+               :headerName "Species Name"
+               :tooltipField (str "abundance_" n "_name")
+               :maxWidth 180
+               :filter "agTextColumnFilter"}
+              {:field (str "abundance_" n "_percent_total_reads")
+               :headerName "Abundance (%)"
+               :maxWidth 120
+               :type "numericColumn"
+               :filter "agNumberColumnFilter"
+               :valueFormatter (fixed 2)}]})
 
-(defn add-bracken-link 
-  [{:keys [run_id library_id ] :as row}]
-  (assoc row :bracken_link (str "data/bracken-species-abundances/" run_id "/" library_id "_bracken_species_abundances.tsv")))
-
-(defn export-library-species-abundance-table
-  [grid-ref run-id]
-  (.exportDataAsCsv (.-api (.-current grid-ref)) (clj->js {:fileName (str run-id "_species_abundance.csv")})))
-
-;; Species Abundance Table Column Definitions
-
-(def library-species-abundance-column-defs
+(def species-abundance-column-defs
   [{:field "library_id"
     :headerName "Library ID"
-    :maxWidth 200
-    :sortable true
-    :resizable true
+    :minWidth 150
+    :maxWidth 220
     :filter "agTextColumnFilter"
-    :pinned "left"
-    :floatingFilter true}
-   {:field "bracken_link"
-    :headerName "Abundances"
-    :maxWidth 128
-    :cellRenderer cell-renderer-hyperlink-bracken
-    :floatingFilter false}
+    :cellRenderer (id-cell-renderer)
+    :pinned "left"}
+   (link-column "bracken_link" "Bracken" "Bracken")
    {:field "project_id"
     :headerName "Project ID"
     :maxWidth 200
-    :sortable true
-    :resizable true
-    :filter "agTextColumnFilter"
-    :floatingFilter true}
-   {:headerName "Most Abundant Species"
-    :children [{:field "abundance_1_name"
-                :maxWidth 140
-                :headerName "Species Name"
-                :sortable true
-                :resizable true
-                :filter "agTextColumnFilter"
-                :floatingFilter true}
-               {:field "abundance_1_fraction_total_reads"
-                :maxWidth 120
-                :headerName "Abundance"
-                :sortable true
-                :resizable true
-                :filter "agNumberColumnFilter"
-                :type "numericColumn"
-                :floatingFilter true}]}
-   {:headerName "2nd Most Abundant Species"
-    :children [{:field "abundance_2_name"
-                :maxWidth 140
-                :headerName "Species Name"
-                :sortable true
-                :resizable true
-                :filter "agTextColumnFilter"
-                :floatingFilter true}
-               {:field "abundance_2_fraction_total_reads"
-                :maxWidth 120
-                :headerName "Abundance (%)"
-                :sortable true
-                :resizable true
-                :filter "agNumberColumnFilter"
-                :type "numericColumn"
-                :floatingFilter true}]}
-   {:headerName "3rd Most Abundant Species"
-    :children [{:field "abundance_3_name"
-                :maxWidth 140
-                :headerName "Species Name"
-                :sortable true
-                :resizable true
-                :filter "agTextColumnFilter"
-                :floatingFilter true}
-               {:field "abundance_3_fraction_total_reads"
-                :maxWidth 120
-                :headerName "Abundance (%)"
-                :sortable true
-                :resizable true
-                :filter "agNumberColumnFilter"
-                :type "numericColumn"
-                :floatingFilter true}]}
-   {:headerName "4th Most Abundant Species"
-    :children [{:field "abundance_4_name"
-                :maxWidth 140
-                :headerName "Species Name"
-                :sortable true
-                :resizable true
-                :filter "agTextColumnFilter"
-                :floatingFilter true}
-               {:field "abundance_4_fraction_total_reads"
-                :maxWidth 120
-                :headerName "Abundance (%)"
-                :sortable true
-                :resizable true
-                :filter "agNumberColumnFilter"
-                :type "numericColumn"
-                :floatingFilter true}]}
-   {:headerName "5th Most Abundant Species"
-    :children [{:field "abundance_5_name"
-                :maxWidth 140
-                :headerName "Species Name"
-                :sortable true
-                :resizable true
-                :filter "agTextColumnFilter"
-                :floatingFilter true}
-               {:field "abundance_5_fraction_total_reads"
-                :maxWidth 120
-                :headerName "Abundance (%)"
-                :sortable true
-                :resizable true
-                :filter "agNumberColumnFilter"
-                :type "numericColumn"
-                :floatingFilter true}]}])
+    :filter "agTextColumnFilter"}
+   (abundance-columns 1 "Most Abundant Species")
+   (abundance-columns 2 "2nd Most Abundant Species")
+   (abundance-columns 3 "3rd Most Abundant Species")
+   (abundance-columns 4 "4th Most Abundant Species")
+   (abundance-columns 5 "5th Most Abundant Species")])
 
-;; Species Abundance Table Component
-
-(defn library-species-abundance-table
-  "Component for displaying species abundance data."
-  []
-  (let [grid-ref (clj->js {:current nil})
-        currently-selected-run-id (:selected-run-id @db)
-        selected-run-species-abundance (get-in @db [:species-abundance currently-selected-run-id])
-        row-data (->> selected-run-species-abundance
-                      (map #(assoc % :run_id currently-selected-run-id))
-                      (map add-bracken-link)
-                      (map (fn [x] (update x :abundance_1_fraction_total_reads #(.toFixed (* 100 %) 2))))
-                      (map (fn [x] (update x :abundance_2_fraction_total_reads #(.toFixed (* 100 %) 2))))
-                      (map (fn [x] (update x :abundance_3_fraction_total_reads #(.toFixed (* 100 %) 2))))
-                      (map (fn [x] (update x :abundance_4_fraction_total_reads #(.toFixed (* 100 %) 2))))
-                      (map (fn [x] (update x :abundance_5_fraction_total_reads #(.toFixed (* 100 %) 2)))))]
-    [:div {:style {:display "grid"
-                   :grid-template-columns "1fr"
-                   :grid-template-rows "11fr 1fr"}}
-     [:div {:class "ag-theme-balham"
-            :style {}}
-      [grid/ag-grid-react
-       {:ref grid-ref
-        :columnDefs library-species-abundance-column-defs
-        :rowData row-data
-        :getRowId (fn [params]
-                    (let [^js data (.-data params)]
-                      (.-library_id data)))
-        :theme "legacy"
-        :pagination false
-        :enableCellTextSelection true
-        :onFirstDataRendered #(-> % .-api .sizeColumnsToFit)
-        :onSelectionChanged #()}
-       ]]
-     [:div {:style {:grid-row "2"}}
-      [:button {:onClick #(export-library-species-abundance-table grid-ref currently-selected-run-id)} "Export CSV"]]]))
-
-
-(defn illumina
-  "Component for displaying all illumina sequencing run QC data."
-  []
-  [:div {:style {:display "grid"
-                 :grid-template-columns "3fr 13fr"
-                 :grid-template-rows "repeat(2, 1fr)"
-                 :gap "4px"
-                 :height "800px"}}
-   [:div {:style {:display "grid"
-                  :grid-column "1"
-                  :grid-row "1 / 3"
-                  :overflow "auto"
-                  :resize "horizontal"}}
-    [illumina-runs-table]]
-   [:div {:style {:display "grid"
-                  :grid-column "2"
-                  :grid-row "1"
-                  :gap "4px"
-                  :overflow "auto"
-                  :resize "horizontal"}}
-    [library-sequence-qc-table]]
-   [:div {:style {:display "grid"
-                  :grid-column "2"
-                  :grid-row "2"
-                  :overflow "auto"
-                  :resize "horizontal"}}
-    [library-species-abundance-table]]])
+(defn species-abundance-table
+  "Species abundances for the selected run. Also takes :loading? and
+  :no-rows-message (see `table`)."
+  [{:keys [row-data run-id] :as props}]
+  [table (assoc props :export-file-name #(str run-id "_species_abundance.csv"))
+   {:columnDefs species-abundance-column-defs
+    :rowData row-data
+    :getRowId (fn [^js params] (.. params -data -library_id))}])
